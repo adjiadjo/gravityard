@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GRAVITYARD — build it, break it, beat the yard</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<!--
+  GRAVITYARD — game shell (presentation layer)
+  ==============================================================
+  EXPECTED INTERFACES (provided by engine.js / gameplay.js):
+
+  engine.js
+    export function createWorld(opts) -> World
+      opts: { seed?: number, gravity?: number }
+      World: {
+        points: Point[], beams: Beam[], ropes: Rope[], wheels: Wheel[],
+        balloons: Balloon[], thrusters: Thruster[], crates: Crate[],
+        flags: Flag[], pins: {x,y}[],
+        wind: number,            // -1..1, current wind
+        shake: number,           // 0..1, screen-shake energy (decays)
+        time: number,            // sim seconds elapsed
+        step(dt): void,          // advance one fixed timestep
+        addPoint(x, y, {pinned, mass}) -> Point
+        addBeam(pa, pb, {material, breakStrain}) -> Beam
+        addRope(pa, pb, {segments}) -> Rope
+        addWheel(x, y, r, {axle}) -> Wheel
+        addBalloon(x, y, r, {lift}) -> Balloon
+        addThruster(x, y, angle, {power}) -> Thruster
+        addCrate(x, y, w, h) -> Crate
+        addFlag(x, y, label) -> Flag
+        removeBeam(beam), removePoint(point)
+        quake(strength), gust(strength), cannon(x, y, angle, power),
+        wreckingBall(x, y)
+        on(event, cb)            // 'break' (beam), 'impact' (x,y,strength),
+                                 // 'goal' (flag), 'place' (part)
+      }
+    Point:    { x, y, px, py, pinned, mass, id }
+    Beam:     { a, b, material: 'wood'|'steel'|'rope', rest, strain: 0..1+,
+                broken, id }
+    Rope:     { points: Point[], material: 'rope', strain, id }
+    Wheel:    { x, y, r, angle, av, points: Point[], beams: Beam[], axle }
+    Balloon:  { x, y, r, lift, point: Point, id }
+    Thruster: { x, y, angle, power, on, point: Point, id }
+    Crate:    { x, y, w, h, angle, vx, vy, points: Point[4], beams: Beam[], id }
+    Flag:     { x, y, label, reached }
+
+  gameplay.js
+    export function createGame(world, hooks) -> Game
+      hooks: { onToast(msg), onLevelComplete(stars), audio }
+      Game: {
+        contract: { kicker, title, goal, progress: 0..1, done },
+        budget: { spent, limit },
+        stars: 0..3,
+        mode: 'build' | 'test' | 'paused',
+        tool: 'beam'|'rope'|'wheel'|'thruster'|'balloon'|'erase'|'grab'|'pin',
+        material: 'wood'|'steel'|'rope',
+        slowMo: boolean,
+        levels: Level[], levelIndex,
+        costOf(kind, material) -> number,
+        canAfford(kind, material) -> boolean,
+        place(kind, material, a, b) -> boolean,
+        eraseAt(x, y), grabAt(x, y), pinAt(x, y),
+        undo(), clearBuild(),
+        startTest(), stopTest(), togglePause(), setSlowMo(b),
+        loadLevel(i), nextLevel(),
+        ghost: { a: {x,y}, b: {x,y}, valid, cost } | null,
+        updateGhost(x, y),
+      }
+
+  Presentation modules in this folder:
+    renderer.js  createRenderer(canvas) -> { draw(world, view), notifyBreak,
+                   notifyImpact, resize }
+    toolbar.js   createToolbar(game, els, audio) -> { update(), setTool,
+                   setMaterial, destroy }
+    audio.js     createAudio() -> { click, creak, thud, boom, whoosh,
+                   setMuted, muted }
+    storage.js   loadJSON/saveJSON, bestStars/saveBestStars, bestBuild/saveBestBuild
+    shots.js     SHOT_NAMES, runShot(world, game, name, seed), shotFromQuery
+
+  No network, no webfonts, no build step. All assets are code-drawn.
+-->
+<div id="app">
+  <canvas id="game-canvas" width="1280" height="720"></canvas>
+
+  <div id="hud">
+    <div id="contract-banner">
+      <div class="contract-kicker" id="contract-kicker">Contract 1 — Span the Gap</div>
+      <h1 id="contract-title">Bridge the quarry</h1>
+      <p id="contract-goal">Build a bridge that holds 3 crates for 5 seconds. Steel is strong, wood is cheap — mind the budget.</p>
+      <div class="contract-progress"><i id="contract-progress-fill"></i></div>
+    </div>
+    <div id="hud-right">
+      <div id="stars" aria-label="stars earned"><span class="star" data-star="1">★</span><span class="star" data-star="2">★</span><span class="star" data-star="3">★</span></div>
+      <div id="stress-wrap">
+        <div class="stress-label"><span>Structure stress</span><span id="stress-pct">0%</span></div>
+        <div id="stress-bar"><i id="stress-fill"></i></div>
+      </div>
+      <div id="budget"><span class="coin">●</span> <span id="budget-spent">0</span> / <span id="budget-limit">400</span> spent</div>
+    </div>
+  </div>
+
+  <div id="toast"></div>
+
+  <div id="toolbar">
+    <div class="tool-group" id="tools-group" aria-label="build tools">
+      <span class="group-label">Tools</span>
+      <button class="tool-btn" data-tool="beam" title="Beam — click two points to span (B)"><span class="key">B</span><span class="icon">▬</span><span class="name">Beam</span></button>
+      <button class="tool-btn" data-tool="rope" title="Rope — flexible, cheap, sags (R)"><span class="key">R</span><span class="icon">〰</span><span class="name">Rope</span></button>
+      <button class="tool-btn" data-tool="wheel" title="Wheel — rolls, carries, drives (W)"><span class="key">W</span><span class="icon">◉</span><span class="name">Wheel</span></button>
+      <button class="tool-btn" data-tool="thruster" title="Thruster — push with fire (T)"><span class="key">T</span><span class="icon">▲</span><span class="name">Thruster</span></button>
+      <button class="tool-btn" data-tool="balloon" title="Balloon — lift anything (L)"><span class="key">L</span><span class="icon">●</span><span class="name">Balloon</span></button>
+      <button class="tool-btn" data-tool="erase" title="Erase — remove a part (E)"><span class="key">E</span><span class="icon">✕</span><span class="name">Erase</span></button>
+      <button class="tool-btn" data-tool="grab" title="Grab — drag points while testing (G)"><span class="key">G</span><span class="icon">✋</span><span class="name">Grab</span></button>
+      <button class="tool-btn" data-tool="pin" title="Pin — anchor a point to the world (P)"><span class="key">P</span><span class="icon">📌</span><span class="name">Pin</span></button>
+    </div>
+
+    <div class="tool-group" id="materials-group" aria-label="materials">
+      <span class="group-label">Material</span>
+      <button class="tool-btn" data-material="wood" title="Wood — cheap, flexible (1)"><span class="key">1</span><span class="name"><span class="swatch wood"></span>Wood</span><span class="price">$60 / m</span></button>
+      <button class="tool-btn" data-material="steel" title="Steel — strong, heavy, pricey (2)"><span class="key">2</span><span class="name"><span class="swatch steel"></span>Steel</span><span class="price">$175 / m</span></button>
+      <button class="tool-btn" data-material="rope" title="Rope — tension only, very cheap (3)"><span class="key">3</span><span class="name"><span class="swatch rope"></span>Rope</span><span class="price">$27 / m</span></button>
+    </div>
+
+    <div class="tool-group" id="test-group" aria-label="test controls">
+      <span class="group-label">Test</span>
+      <button class="tool-btn wide play-btn" id="btn-play" title="Run the test — let gravity judge (Space)"><span class="key">␣</span><span class="icon">▶</span><span class="name">Test it</span></button>
+      <button class="tool-btn" id="btn-slowmo" title="Slow motion (S)"><span class="key">S</span><span class="icon">◔</span><span class="name">Slow-mo</span></button>
+      <button class="tool-btn" id="btn-undo" title="Undo last part (Ctrl+Z)"><span class="key">⌃Z</span><span class="icon">↩</span><span class="name">Undo</span></button>
+    </div>
+
+    <div class="tool-group" id="forces-group" aria-label="stress forces">
+      <span class="group-label">Forces</span>
+      <button class="tool-btn" id="btn-wind" title="Wind gust (hold to blow)"><span class="key">~</span><span class="icon">≋</span><span class="name">Wind</span></button>
+      <button class="tool-btn" id="btn-quake" title="Earthquake (Q)"><span class="key">Q</span><span class="icon">≋</span><span class="name">Quake</span></button>
+      <button class="tool-btn" id="btn-cannon" title="Cannon shot at cursor (C)"><span class="key">C</span><span class="icon">✦</span><span class="name">Cannon</span></button>
+      <button class="tool-btn" id="btn-wreck" title="Wrecking ball (V)"><span class="key">V</span><span class="icon">⬤</span><span class="name">Wrecker</span></button>
+      <button class="tool-btn" id="btn-sound" title="Sound on/off (M)"><span class="key">M</span><span class="icon">♪</span><span class="name">Sound</span></button>
+    </div>
+  </div>
+
+  <div id="level-overlay">
+    <div class="card">
+      <h2 id="overlay-title">Contract complete!</h2>
+      <div class="stars-big" id="overlay-stars"><span class="star" data-star="1">★</span><span class="star" data-star="2">★</span><span class="star" data-star="3">★</span></div>
+      <p id="overlay-text">The yard holds. The foreman is impressed.</p>
+      <button class="next-btn" id="btn-next-level">Next contract →</button>
+    </div>
+  </div>
+
+  <div id="rotate-note">GRAVITYARD plays best on a desktop browser, 1280×720 or larger.</div>
+</div>
+
+<script type="module">
+import { createWorld } from './engine.js';
+import { createGame } from './gameplay.js';
+import { createRenderer } from './renderer.js';
+import { createToolbar } from './toolbar.js';
+import { createAudio } from './audio.js';
+import { runShot } from './shots.js';
+
+const canvas = document.getElementById('game-canvas');
+const params = new URLSearchParams(location.search);
+const shotName = params.get('shot');
+const seed = Number(params.get('seed') || '1337') >>> 0;
+
+const audio = createAudio();
+const world = createWorld({ seed });
+const renderer = createRenderer(canvas);
+
+let toastTimer = 0;
+const toastEl = document.getElementById('toast');
+function showToast(msg, ms = 2600) {
+  toastEl.textContent = msg;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), ms);
+}
+
+const overlay = document.getElementById('level-overlay');
+function showLevelComplete(stars) {
+  document.getElementById('overlay-title').textContent = 'Contract complete!';
+  document.getElementById('overlay-stars').querySelectorAll('.star').forEach((el, i) => {
+    el.classList.toggle('lit', i < stars);
+  });
+  overlay.classList.add('show');
+  audio.boom(0.5);
+}
+
+const game = createGame(world, {
+  onToast: showToast,
+  onLevelComplete: showLevelComplete,
+  audio,
+});
+document.getElementById('btn-next-level').addEventListener('click', () => {
+  overlay.classList.remove('show');
+  game.nextLevel();
+});
+
+const toolbar = createToolbar(game, {
+  root: document.getElementById('toolbar'),
+  playBtn: document.getElementById('btn-play'),
+  slowmoBtn: document.getElementById('btn-slowmo'),
+  undoBtn: document.getElementById('btn-undo'),
+  windBtn: document.getElementById('btn-wind'),
+  quakeBtn: document.getElementById('btn-quake'),
+  cannonBtn: document.getElementById('btn-cannon'),
+  wreckBtn: document.getElementById('btn-wreck'),
+  soundBtn: document.getElementById('btn-sound'),
+  starsEl: document.getElementById('stars'),
+  stressBar: document.getElementById('stress-bar'),
+  stressFill: document.getElementById('stress-fill'),
+  stressPct: document.getElementById('stress-pct'),
+  budgetSpent: document.getElementById('budget-spent'),
+  budgetLimit: document.getElementById('budget-limit'),
+  budgetEl: document.getElementById('budget'),
+  contractKicker: document.getElementById('contract-kicker'),
+  contractTitle: document.getElementById('contract-title'),
+  contractGoal: document.getElementById('contract-goal'),
+  contractProgress: document.getElementById('contract-progress-fill'),
+}, audio);
+
+// Engine -> presentation effects + audio
+world.on('break', (beam) => {
+  const mx = (beam.a.x + beam.b.x) / 2, my = (beam.a.y + beam.b.y) / 2;
+  renderer.notifyBreak(beam, mx, my);
+  audio.boom(0.8);
+  audio.creak(0.4);
+});
+world.on('impact', (x, y, strength) => {
+  renderer.notifyImpact(x, y, strength);
+  if (strength > 0.35) audio.thud(Math.min(1, strength));
+});
+world.on('place', () => audio.click());
+world.on('goal', (flag) => {
+  showToast('Flag reached — ' + (flag.label || 'contract goal!'));
+  audio.boom(0.4);
+});
+
+// Mouse / touch: build + grab, in canvas coordinates.
+const SNAP = 20;
+function toWorld(e) {
+  const r = canvas.getBoundingClientRect();
+  const x = ((e.clientX - r.left) / r.width) * 1280;
+  const y = ((e.clientY - r.top) / r.height) * 720;
+  return { x, y };
+}
+let dragStart = null;
+let lastPointer = { x: 0, y: 0 };
+
+canvas.addEventListener('pointerdown', (e) => {
+  canvas.setPointerCapture(e.pointerId);
+  const p = toWorld(e);
+  lastPointer = p;
+  if (game.mode === 'build') {
+    if (game.tool === 'beam' || game.tool === 'rope') {
+      dragStart = { x: Math.round(p.x / SNAP) * SNAP, y: Math.round(p.y / SNAP) * SNAP };
+      game.updateGhost(dragStart.x, dragStart.y);
+    } else if (game.tool === 'wheel' || game.tool === 'thruster' || game.tool === 'balloon') {
+      game.place(game.tool, game.material, p, null);
+    } else if (game.tool === 'erase') {
+      game.eraseAt(p.x, p.y);
+    } else if (game.tool === 'pin') {
+      game.pinAt(p.x, p.y);
+    }
+  } else if (game.tool === 'grab') {
+    game.grabAt(p.x, p.y);
+  }
+});
+canvas.addEventListener('pointermove', (e) => {
+  const p = toWorld(e);
+  lastPointer = p;
+  if (dragStart && game.mode === 'build') {
+    const gx = Math.round(p.x / SNAP) * SNAP, gy = Math.round(p.y / SNAP) * SNAP;
+    game.updateGhost(gx, gy);
+  }
+  if (game.tool === 'grab' && e.buttons) game.grabMove(p.x, p.y);
+});
+canvas.addEventListener('pointerup', (e) => {
+  const p = toWorld(e);
+  if (dragStart && game.mode === 'build' && (game.tool === 'beam' || game.tool === 'rope')) {
+    const gx = Math.round(p.x / SNAP) * SNAP, gy = Math.round(p.y / SNAP) * SNAP;
+    if (Math.hypot(gx - dragStart.x, gy - dragStart.y) >= SNAP) {
+      game.place(game.tool, game.material, dragStart, { x: gx, y: gy });
+    }
+  }
+  dragStart = null;
+  game.updateGhost(null, null);
+  if (game.tool === 'grab') game.grabEnd();
+});
+
+// Fixed-timestep main loop (60 Hz sim, render each frame).
+const DT = 1 / 60;
+let acc = 0, last = performance.now();
+let shotDone = false;
+
+function frame(now) {
+  const elapsed = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  if (game.mode === 'test') {
+    acc += elapsed * (game.slowMo ? 0.35 : 1);
+    while (acc >= DT) { world.step(DT); acc -= DT; }
+  }
+  renderer.draw(world, {
+    mode: game.mode,
+    tool: game.tool,
+    ghost: game.ghost,
+    contract: game.contract,
+    stress: game.maxStrain ? game.maxStrain() : 0,
+    pointer: lastPointer,
+  });
+  toolbar.update(world, game);
+  if (shotName && !shotDone) {
+    // One clean frame after the frozen scene is drawn.
+    shotDone = true;
+    window.__shotReady = true;
+  }
+  requestAnimationFrame(frame);
+}
+
+if (shotName) {
+  // Scripted deterministic screenshot scene: build, step, freeze.
+  // runShot sets game.mode ('paused' for action shots, 'build' for build-mode).
+  const ok = runShot(world, game, shotName, seed);
+  if (!ok) console.warn('unknown shot:', shotName);
+  renderer.draw(world, {
+    mode: game.mode, tool: game.tool, ghost: game.ghost,
+    contract: game.contract, stress: 0, pointer: lastPointer,
+    shot: shotName,
+  });
+  toolbar.update(world, game);
+  window.__shotReady = true;
+} else {
+  game.loadLevel(0);
+  requestAnimationFrame(frame);
+}
+
+// Expose for debugging / the main agent's harness.
+window.__gravityard = { world, game, renderer, toolbar, audio, runShot };
+</script>
+</body>
+</html>
